@@ -7,8 +7,9 @@ from registry import SIGNAL_SCHEMA_VERSION, EVIDENCE_REGISTRY_VERSION
 
 
 def validate_records(records: list[dict], *, allow_feature_refresh: bool = False,
+                     allow_mixed_feature_versions: bool = False,
                      feature_schema_version: str = FEATURE_SCHEMA_VERSION) -> dict:
-    """Validate signal contracts; frozen studies explicitly supply their schema."""
+    """Validate signal contracts; mixed feature sources require refresh opt-in."""
     from apk_llm_analysis import EXTRACTOR_VERSION
     expected = {"extractor_version": EXTRACTOR_VERSION, "signal_schema_version": SIGNAL_SCHEMA_VERSION,
                 "signal_registry_version": EVIDENCE_REGISTRY_VERSION, "feature_schema_version": feature_schema_version}
@@ -30,7 +31,8 @@ def validate_records(records: list[dict], *, allow_feature_refresh: bool = False
             raise ValueError("Only the feature schema differs; use export_features.py --revectorize to recompute saved signals without APK re-extraction.")
         if any(metadata.get(k) != v for k, v in checked.items()):
             raise ValueError("Input signals have an old, missing or incompatible version; re-extract into a new output directory.")
-    if allow_feature_refresh and len(source_feature_versions) != 1:
+    if allow_feature_refresh and (not source_feature_versions or (
+            len(source_feature_versions) != 1 and not allow_mixed_feature_versions)):
         raise ValueError("Feature refresh requires one explicit source feature version; missing/mixed manifests are not accepted.")
     return expected
 

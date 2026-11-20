@@ -117,7 +117,11 @@ def main() -> int:
             if args.revectorize and features_path.resolve() in {
                     jsonl_path.resolve(), (out_dir / 'features.csv').resolve(), labels_path.resolve()}:
                 raise ValueError('Revectorization requires a separate feature CSV; source files and labels are protected.')
-            contract = validate_records(records, allow_feature_refresh=True) if args.revectorize else validate_records(records)
+            if args.revectorize:
+                contract = validate_records(records, allow_feature_refresh=True,
+                                            allow_mixed_feature_versions=True)
+            else:
+                contract = validate_records(records)
             if features_path.exists() and not args.force and read_contract(features_path) != contract:
                 raise ValueError("Existing feature CSV has an incompatible/missing manifest; use a new output directory or rebuild features with --force --features-only.")
     except ValueError as exc:
@@ -188,9 +192,14 @@ def main() -> int:
             'operation': 'revectorize', 'source_jsonl': str(jsonl_path.resolve()),
             'source_sha256': hashlib.sha256(jsonl_path.read_bytes()).hexdigest(),
             'source_record_count': len(records),
-            'source_feature_schema_version': records[0]['metadata']['feature_schema_version'],
             'target_feature_schema_version': FEATURE_SCHEMA_VERSION,
         }
+        source_feature_versions = Counter(
+            record['metadata']['feature_schema_version'] for record in records)
+        if len(source_feature_versions) == 1:
+            manifest['derivation']['source_feature_schema_version'] = next(iter(source_feature_versions))
+        else:
+            manifest['derivation']['source_feature_schema_versions'] = dict(sorted(source_feature_versions.items()))
     if args.preview:
         version_keys = ("extractor_version", "signal_schema_version", "signal_registry_version", "feature_schema_version")
         versions = Counter(json.dumps({k: (rec.get("metadata") or {}).get(k) for k in version_keys},

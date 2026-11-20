@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import json
 from pathlib import Path
 import sys
@@ -214,6 +215,76 @@ class SemanticFeatures60Tests(unittest.TestCase):
             self.assertEqual(labels.read_text(encoding='utf-8'), 'preserve')
             with self.assertRaisesRegex(ValueError, 'retrain'):
                 check_model_contract(metadata, read_contract(target))
+
+    def test_revectorize_mixed_feature_versions_preserves_sources_and_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = 'features-57d-v2026.10.24.1'
+            newer = 'features-59d-v2026.10.25.1'
+            records = [
+                {'apk_path': f'{i}.apk', 'signals': literal('/v1/chat/completions'),
+                 'metadata': {**validate_records([]), 'feature_schema_version': version,
+                              'size_bytes': i + 1}}
+                for i, version in enumerate((old, newer, old))]
+            source = root / 'apks.jsonl'
+            source.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+            original_source = source.read_bytes()
+            labels = root / 'labels.csv'
+            labels.write_text('preserve labels', encoding='utf-8')
+            with patch.object(sys, 'argv', ['export_features.py', '--jsonl', str(source), '--revectorize']), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(export_main(), 0)
+            target = root / 'features_revectorized.csv'
+            manifest = json.loads(target.with_name(target.name + '.manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['contract'], validate_records([]))
+            self.assertEqual(manifest['derivation']['source_feature_schema_versions'], {old: 2, newer: 1})
+            self.assertNotIn('source_feature_schema_version', manifest['derivation'])
+            self.assertEqual(manifest['derivation']['source_record_count'], 3)
+            self.assertEqual(source.read_bytes(), original_source)
+            self.assertEqual(labels.read_text(encoding='utf-8'), 'preserve labels')
+            with target.open(encoding='utf-8', newline='') as stream:
+                reader = csv.DictReader(stream)
+                self.assertEqual(reader.fieldnames, ['apk_path', *self.fv.feature_names])
+                exported = list(reader)
+            self.assertEqual(len(exported), len(records))
+            for record, row in zip(records, exported):
+                self.assertEqual(row['apk_path'], record['apk_path'])
+                self.assertEqual([float(row[name]) for name in self.fv.feature_names],
+                                 self.fv.vectorize_one(record['signals'], record['metadata']))
+
+    def test_mixed_feature_refresh_requires_explicit_opt_in(self):
+        contract = validate_records([])
+        records = [{'metadata': {**contract, 'feature_schema_version': version}}
+                   for version in ('features-57d-v2026.10.24.1', 'features-59d-v2026.10.25.1')]
+        with self.assertRaisesRegex(ValueError, 'mixed'):
+            validate_records(records, allow_feature_refresh=True)
+        self.assertEqual(validate_records(records, allow_feature_refresh=True,
+                                         allow_mixed_feature_versions=True), contract)
+        with self.assertRaisesRegex(ValueError, 'Only the feature schema differs'):
+            validate_records(records, allow_mixed_feature_versions=True)
+
+    def test_revectorize_rejects_missing_versions_and_incompatible_signals_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = [{'apk_path': f'{i}.apk', 'signals': [],
+                        'metadata': {**validate_records([]), 'feature_schema_version': version}}
+                       for i, version in enumerate(('features-57d-v2026.10.24.1',
+                                                    'features-59d-v2026.10.25.1'))]
+            source = root / 'apks.jsonl'
+            target = root / 'features_revectorized.csv'
+            manifest = target.with_name(target.name + '.manifest.json')
+            target.write_text('existing features', encoding='utf-8')
+            manifest.write_text('existing manifest', encoding='utf-8')
+            for key, value in [('feature_schema_version', None), ('feature_schema_version', ''),
+                               ('feature_schema_version', 'unversioned'), ('extractor_version', 'old'),
+                               ('signal_schema_version', 'old'), ('signal_registry_version', 'old')]:
+                with self.subTest(key=key, value=value):
+                    invalid = copy.deepcopy(records)
+                    invalid[1]['metadata'][key] = value
+                    source.write_text(''.join(json.dumps(r) + '\n' for r in invalid), encoding='utf-8')
+                    with patch.object(sys, 'argv', ['export_features.py', '--jsonl', str(source), '--revectorize']), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(export_main(), 1)
+                    self.assertEqual(target.read_text(encoding='utf-8'), 'existing features')
+                    self.assertEqual(manifest.read_text(encoding='utf-8'), 'existing manifest')
 
 
 if __name__ == '__main__':
