@@ -134,7 +134,7 @@ def portfolio_summary(groups, labels):
     return summary, pairs, np.repeat(1 / (len(multi) * pair_counts), pair_counts), agreement
 
 
-def stratified_baseline(labels, strata, pairs, weights, observed, replicates, seed):
+def stratified_baseline(labels, strata, pairs, weights, observed, replicates, seed, *, keep_draws=False):
     strata_indices = [np.array(group) for group in groups_for(strata)]
     stratum_ids = np.empty(len(labels), dtype=int)
     counts = np.empty((len(strata_indices), len(ARCH)), dtype=int)
@@ -167,7 +167,119 @@ def stratified_baseline(labels, strata, pairs, weights, observed, replicates, se
         summary.update(permutations=replicates, exceedances=exceedances,
                        p_one_sided=(exceedances + 1) / (replicates + 1),
                        null_percentiles_95=np.quantile(simulated, [0.025, 0.975]).tolist())
+        if keep_draws:
+            summary["null_distribution"] = simulated.tolist()
     return summary
+
+
+def render_agreement_figure(draws, observed, expected, central_interval, observed_interval, output_dir):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.font_manager import fontManager
+    from matplotlib.ticker import MaxNLocator, MultipleLocator, PercentFormatter
+
+    available_fonts = {font.name for font in fontManager.ttflist}
+    cjk_font = next((name for name in ("Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC",
+                                       "PingFang SC", "SimHei") if name in available_fonts), None)
+    require(cjk_font is not None, "Install a Simplified Chinese font to render the bilingual figure")
+
+    captions = {
+        "en": {
+            "title": "Architecture prediction agreement within developer-name groups",
+            "subtitle": "{n:,} label permutations within functional category and version upload year",
+            "x": "Within-group agreement (groups weighted equally)",
+            "y": "Number of permutations",
+            "expected": "Null expectation",
+            "observed": "Observed agreement",
+            "gap": "{gap:+.2f} percentage points",
+            "null_interval": "Central 95% of permutations",
+            "observed_interval": "95% group bootstrap interval",
+        },
+        "zh": {
+            "title": "开发者名称组内的架构预测一致率",
+            "subtitle": "按功能类别和版本上传年份分层置换架构标签 {n:,} 次",
+            "x": "组内架构预测一致率（各组等权）",
+            "y": "置换次数",
+            "expected": "随机对照期望",
+            "observed": "实际观察值",
+            "gap": "{gap:+.2f} 个百分点",
+            "null_interval": "置换分布中央 95%",
+            "observed_interval": "按组重抽样的 95% 区间",
+        },
+    }
+    null_low, null_high = central_interval
+    observed_low, observed_high = observed_interval
+    bin_width = 0.005
+    bin_start = int(np.floor(min(draws) / bin_width))
+    bin_stop = int(np.floor(max(draws) / bin_width)) + 1
+    bins = np.arange(bin_start, bin_stop + 1) * bin_width
+    counts, _ = np.histogram(draws, bins=bins)
+    require(counts.sum() == len(draws), "Histogram must contain every permutation")
+    x_min = max(0, min(bins[0], expected, observed, observed_low) - 0.018)
+    x_max = min(1, max(bins[-1], expected, observed, observed_high) + 0.040)
+
+    ink, muted, blue = "#18283a", "#596371", "#205588"
+    gray, band, line_gray = "#a1aab3", "#edf0f3", "#424c57"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for lang, words in captions.items():
+        font = cjk_font if lang == "zh" else "DejaVu Sans"
+        with plt.rc_context({"font.family": font, "font.size": 10, "svg.fonttype": "path"}):
+            fig, (comparison, ax, intervals) = plt.subplots(
+                3, 1, figsize=(8.0, 4.35), sharex=True, height_ratios=(0.88, 2.25, 0.9))
+            fig.subplots_adjust(left=0.102, right=0.977, top=0.826, bottom=0.137, hspace=0.06)
+            fig.text(0.102, 0.959, words["title"], va="top", color=ink,
+                     fontsize=14 if lang == "zh" else 12.6, fontweight="semibold")
+            fig.text(0.102, 0.899, words["subtitle"].format(n=len(draws)), va="top", color=muted, fontsize=9.3)
+
+            comparison.set_ylim(0, 1)
+            comparison.set_axis_off()
+            comparison.plot([expected, expected, observed, observed], [0.06, 0.20, 0.20, 0.06],
+                            color="#8994a0", linewidth=0.9)
+            comparison.text((expected + observed) / 2, 0.30, words["gap"].format(gap=(observed - expected) * 100),
+                            ha="center", va="bottom", color=ink, fontsize=11, fontweight="semibold")
+            for value, key, color in ((expected, "expected", line_gray), (observed, "observed", blue)):
+                comparison.text(value, 0.995, words[key], ha="center", va="top", color=color, fontsize=9.5)
+                comparison.text(value, 0.74, f"{value:.2%}", ha="center", va="top", color=color,
+                                fontsize=15, fontweight="semibold")
+
+            ax.set_axisbelow(True)
+            ax.grid(axis="y", color="#e5e9ed", linewidth=0.75)
+            ax.axvspan(null_low, null_high, facecolor=band, linewidth=0, zorder=0)
+            ax.bar(bins[:-1], counts, width=bin_width, align="edge", color=gray,
+                   edgecolor="white", linewidth=0.42, zorder=2)
+            ax.axvline(expected, color=line_gray, linestyle=(0, (4, 2.5)), linewidth=1.4)
+            ax.axvline(observed, color=blue, linewidth=1.9)
+            ax.set(xlim=(x_min, x_max), ylim=(0, max(counts) * 1.085), ylabel=words["y"])
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=4, integer=True))
+            ax.spines[["top", "right"]].set_visible(False)
+            ax.spines[["left", "bottom"]].set_color("#a2abb5")
+            ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+            ax.tick_params(axis="y", color="#a2abb5", labelcolor=ink)
+
+            intervals.set(ylim=(0, 1), yticks=[], xlabel=words["x"])
+            intervals.xaxis.set_major_locator(MultipleLocator(0.10))
+            intervals.xaxis.set_minor_locator(MultipleLocator(0.05))
+            intervals.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=0))
+            intervals.spines[["top", "right", "left"]].set_visible(False)
+            intervals.spines["bottom"].set_color("#a2abb5")
+            intervals.tick_params(axis="x", which="both", color="#a2abb5", labelcolor=ink)
+
+            for estimate, (lo, hi), key, color in (
+                (expected, central_interval, "null_interval", line_gray),
+                (observed, observed_interval, "observed_interval", blue),
+            ):
+                intervals.text(estimate, 0.94, words[key], ha="center", va="top", color=color, fontsize=9)
+                intervals.text(estimate, 0.64, f"{lo:.2%}–{hi:.2%}",
+                               ha="center", va="top", color=color, fontsize=9.6)
+                intervals.hlines(0.22, lo, hi, color=color, linewidth=1.3)
+                intervals.vlines([lo, hi], 0.14, 0.30, color=color, linewidth=1.1)
+                intervals.plot(estimate, 0.22, "o", color=color, markersize=3.7)
+
+            for ext in ("png", "svg"):
+                fig.savefig(output_dir / f"paper_rq4_developer_agreement_{lang}.{ext}", dpi=300, facecolor="white")
+            plt.close(fig)
 
 
 def technical_overlap(evidence_dir, apps, pairs, names):
@@ -292,8 +404,11 @@ def main():
     parser.add_argument("--case-apk-dir", type=Path)
     parser.add_argument("--permutations", type=int, default=9999)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--figure-dir", type=Path, help="Save the bilingual permutation figure as PNG and SVG")
     args = parser.parse_args()
     require(args.permutations >= 0, "Use a non-negative number of permutations")
+    if args.figure_dir is not None and args.permutations == 0:
+        parser.error("--figure-dir requires at least one permutation")
 
     apps, audit = load_inputs(args.data_dir)
     fields = load_developer_fields(args.data_dir, apps)
@@ -303,10 +418,14 @@ def main():
     main_stats, pairs, weights, agreement = portfolio_summary(name_groups, labels)
     strata_upload = [(app.category, app.upload.year) for app in apps]
     baseline = stratified_baseline(labels, strata_upload, pairs, weights, agreement.mean(),
-                                   args.permutations, args.seed)
+                                   args.permutations, args.seed, keep_draws=args.figure_dir is not None)
     rng = np.random.default_rng(args.seed)
     samples = rng.choice(agreement, size=(10000, len(agreement))).mean(axis=1)
     main_stats["group_bootstrap_95"] = np.quantile(samples, [0.025, 0.975]).tolist()
+    if args.figure_dir is not None:
+        render_agreement_figure(baseline.pop("null_distribution"), main_stats["group_weighted"],
+                                baseline["expected_group_weighted"], baseline["null_percentiles_95"],
+                                main_stats["group_bootstrap_95"], args.figure_dir)
     main_stats["pure_groups_by_architecture"] = dict(sorted(Counter(
         apps[g[0]].architecture for g in name_groups
         if len(g) >= 2 and np.all(labels[g] == labels[g[0]])).items()))

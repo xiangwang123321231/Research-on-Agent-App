@@ -10,6 +10,9 @@ instead of being mixed into the primary LLM candidate pool.
 Every emitted record contains the rule ids and source snippets that caused it
 to be selected.  The resulting candidates should still be screened by the
 semantic LLM stage and, ultimately, by APK evidence.
+
+Use --ruleset v5 to reproduce the original channel B keyword retrieval.
+The default v6 rules expand multilingual and concrete language evidence.
 """
 
 from __future__ import annotations
@@ -29,11 +32,22 @@ import sys
 from typing import Any, Iterable
 
 
-SCRIPT_VERSION = "llm-keyword-retrieval-v5"
-RULESET_VERSION = "llm-keywords-2026-09-16-v5-language-coverage-fixes"
+DEFAULT_RULESET = "v6"
+RULESET_VERSIONS = {
+    "v5": (
+        "llm-keyword-retrieval-v5",
+        "llm-keywords-2026-09-16-v5-language-coverage-fixes",
+        "language-features-override-traditional-terms-v2",
+    ),
+    "v6": (
+        "llm-keyword-retrieval-v6",
+        "llm-keywords-v6-multilingual-and-concrete-language",
+        "language-features-override-traditional-terms-v3",
+    ),
+}
+SCRIPT_VERSION, RULESET_VERSION, SELECTION_POLICY_VERSION = RULESET_VERSIONS[DEFAULT_RULESET]
 ANALYSIS_SCHEMA_VERSION = "llm-keyword-analysis-v3"
 SUMMARY_SCHEMA_VERSION = "llm-keyword-summary-v3"
-SELECTION_POLICY_VERSION = "language-features-override-traditional-terms-v2"
 CONTEXT_WINDOW_CHARS = 600
 
 TAG_RE = re.compile(r"<[^>]+>")
@@ -722,6 +736,202 @@ MODEL_CONTEXT_RE = bounded_alternatives(
 )
 
 
+# Add evidence of a particular language function, not standalone "GPT",
+# "AI teacher", "AI translator", or a generic model/provider reference.
+V6_CONTEXT_WINDOW_CHARS = 140
+V6_MEDIA_CONTEXT_PADDING = 48
+V6_AI_CUE_RE = bounded_alternatives(
+    r"(?:ai|a\.i\.)(?!(?:[\s-]+(?:powered|generated|driven|enhanced))?[\s-]+(?:images?|photos?|anime|art|avatars?|videos?|music|audio|logos?|ocr|upscal\w*)\b)",
+    r"artificial\s+intelligence|neural\s+networks?|natural\s+language\s+processing",
+    r"gpt|open[\s._-]+ai|gemini\s+for\s+home",
+    r"chatgpt[A-Za-z0-9]{1,28}|[A-Za-z][A-Za-z0-9]{1,28}gpt",
+    r"inteligencia\s+artificial|inteligência\s+artificial|künstlich\w*\s+intelligenz|\bIA\s+GPT\b",
+)
+V6_SCAN_HINT_RE = re.compile(
+    V6_AI_CUE_RE.pattern
+    + r"|(?<![A-Za-z0-9])(?:generative|AI)(?![A-Za-z0-9])"
+      r"|(?:大|小)[型規规]?(?:语言|語言)模型|大規模言語モデル"
+      r"|대규모\s*언어\s*모델|人工[智知][能慧]|生成\s*AI",
+    re.IGNORECASE,
+)
+
+V6_DIRECT_RULES: tuple[Rule, ...] = (
+    Rule(
+        "v6.technology.llm_name_variants",
+        "llm_technology",
+        "explicit_llm_technology",
+        re.compile(
+            r"\bgenerative[\s‐‑–—-]+pre[\s‐‑–—-]*trained[\s‐‑–—-]+transformers?\b"
+            r"|(?:大|小)[型規规]?(?:语言|語言)模型|大規模言語モデル|대규모\s*언어\s*모델",
+            re.IGNORECASE,
+        ),
+    ),
+    Rule(
+        "v6.named.adopted_model_or_service_variant",
+        "named_llm",
+        "strong_identity",
+        bounded_alternatives(
+            r"gemini\s+for\s+home",
+            r"gpt\s+(?:api|technolog(?:y|ies)|tool\s+software)",
+            r"open[\s._-]+ai\s+api",
+            r"(?:uses?|using|integrated|powered\s+by|built\s+(?:on|with)|with\s+the\s+help\s+of)\s+(?:an?\s+|the\s+|our\s+)?(?:open[\s._-]+ai|gpt)\s+api\b",
+            r"(?:GPT[\s-]+(?:driven|powered|based)\s+quiz(?:zes)?|uses?\s+GPT\s+to\s+(?:provide|generate)\s+(?:[A-Za-z-]+\s+){0,2}(?:answers?|replies))",
+        ),
+    ),
+    Rule(
+        "v6.function.localized_language_ai",
+        "language_function",
+        "explicit_language_function",
+        re.compile(
+            r"(?:AI|人工[智知][能慧])\s*(?:智能)?(?:[對对][話话]|[问問]答|聊天|"
+            r"[写寫]作|[幫帮]你[写寫]|[潤润]色|总结|總結|[擴扩][寫写]|"
+            r"[改續续][写寫]|生成(?:文本|文案|故事|回[覆复]))"
+            r"|[跟和與与]\s*AI\s*(?:聊天|[對对][話话])"
+            r"|AI\s*[创創]作助手[^。！？]{0,85}(?:[潤润]色|[改擴扩][写寫]|生成文案)"
+            r"|AI\s*翻[译譯][^。！？]{0,170}(?:主[题題][写寫]作|文本[潤润]色|[擴扩][寫写]|生成文案)"
+            r"|(?:生成\s*AI|AIアシスタント)[^。！？]{0,52}(?:チャット|質問に回答|文章作成|文章を(?:生成|要約))"
+            r"|(?:초거대\s*)?AI(?:가|와|로|를)?\s*(?:자유\s*대화|질의응답|영작|작문|"
+            r"(?:선)?질문과\s*답변|(?:상담|해설)[^.。!?]{0,85}답변)"
+            r"|\b(?:pregunt\w*|respuest\w*|deberes|convers\w*)\b[^.!?]{0,95}\bIA\s+GPT\b",
+            re.IGNORECASE,
+        ),
+    ),
+    Rule(
+        "v6.function.explicit_ai_dialogue",
+        "language_function",
+        "explicit_language_function",
+        bounded_alternatives(
+            r"(?:chat|talk|converse|speak)\s+(?:with|to)\s+(?:(?:an?|the|your|our)\s+)?(?:personal\s+)?(?:AI|artificial\s+intelligence)(?![\s-]+(?:devices?|speakers?|voices?|voice[\s-]+(?:filters?|changers?)|photos?|faces?|avatars?|images?|anime|videos?|lip[\s-]+sync)\b)",
+            r"(?:ask|pose)\s+(?:our|your|the)\s+AI(?:[-\s]+(?:tool|teacher|oracle|sponsor|astrologer|coach|assistant|lawyer))?\s+(?:any\s+question|questions?|anything|to\s+(?:write|draft|create|generate|explain|summari[sz]e|rewrite)\b)",
+            r"(?:talk|converse|chat)\s+(?:24/7\s+)?(?:to|with)\s+(?:(?:an?|your|the|our)\s+)?AI[\s-]+(?:sponsors?|teachers?|lawyers?|therapists?|priests?|astrologers?)",
+            r"(?:ask|pose)\s+(?:me|us)\s+anything\s*[-–—:]?\s*AI",
+        ),
+    ),
+)
+
+V6_TEXT_OBJECT = (
+    r"(?:cover\s+letters?|r[eé]sum[eé]s?|CVs?|self[\s-]+introductions?|intro|"
+    r"letters?|(?:application|follow[\s-]+up)\s+(?:messages?|texts?)|messages?|"
+    r"texts?(?![\s-]+(?:prompts?|to[\s-]+(?:images?|videos?|speech))\b)|articles?|essays?|emails?|poems?|example\s+sentences?|"
+    r"(?:social\s+media\s+)?comments?|(?:video\s+)?scripts?|"
+    r"(?:social\s+media\s+|linkedin\s+|instagram\s+)?posts?|"
+    r"product\s+descriptions?|marketing\s+copy|"
+    r"captions?\s+for\s+(?:your\s+)?(?:photos?|pictures?|social\s+media|posts?)|"
+    r"titles?\s*,\s*tags?\s*,\s*descriptions?|"
+    r"(?:practice\s+)?quizzes?|flashcards?|study\s+guides?|"
+    r"(?:exam|practice|personalized|multiple[\s-]+choice)\s+questions?|"
+    r"(?:song\s+)?lyrics|puns?|jokes?|recipes?|stor(?:y|ies)|narratives?|"
+    r"pickup\s+lines|compliments?|(?:professional|written)\s+(?:feedback|reports?)|"
+    r"legal\s+(?:opinions?|documents?)|(?:structured|detailed|professional|clinical|meeting|study)\s+notes|"
+    r"(?:presentation|slide)\s+(?:outlines?|content|decks?)|presentations?|slides)"
+)
+V6_TEXT_MODIFIERS = (
+    r"(?:(?:a|an|the|any|your|our|own|new|short|long|unique|multiple|"
+    r"custom(?:i[sz]ed)?|tailored|personal(?:i[sz]ed)?|professional|"
+    r"compelling|creative|captivating|detailed|complete|dynamic|accurate|"
+    r"original|engaging|instant|high[\s-]*quality|different|"
+    r"useful|automated|concise|relevant|optimized|polished|funny|hilarious|"
+    r"awesome|human[\s-]*like)[\s,]+){0,5}"
+    r"(?:list\s+of\s+)?"
+)
+V6_FEATURE_RULES: tuple[Rule, ...] = (
+    Rule(
+        "v6.context.specific_text_output",
+        "contextual_language_function",
+        "contextual_language_function",
+        bounded_alternatives(
+            r"(?:generat(?:es?|ed|ing)|creat(?:es?|ed|ing)|writ(?:es?|ing)|draft(?:s|ed|ing)?|"
+            r"craft(?:s|ed|ing)?|compos(?:es?|ed|ing)|produc(?:es?|ed|ing))[\s-]+"
+            + V6_TEXT_MODIFIERS + V6_TEXT_OBJECT
+            + r"(?!\s+(?:images?|photos?|art|posters?|videos?|animations?|templates?|designs?|effects?|fonts?|filters?|overlays?)\b)",
+            V6_TEXT_OBJECT + r"[\s-]+(?:generat(?:ors?|ion)|creat(?:ors?|ion)|writers?|builders?)",
+            V6_TEXT_OBJECT + r"\s+(?:generated|written|drafted|crafted|composed)\s+(?:by|with|using)\b",
+            r"AI[\s-]+(?:powered|driven)[\s-]+(?:product\s+descriptions?|application\s+messages?|marketing\s+copy)",
+            r"caption(?:s|ing)?\s+for\s+(?:your\s+)?(?:pictures?|photos?|social\s+media)\s+(?:using|with|by)\b",
+            r"generat(?:e[sd]?|ing)\s+(?:high[\s-]+quality\s+|original\s+|personalized\s+)?content\s+such\s+as\s+(?:articles?|essays?|emails?|text|messages?|stories)",
+            r"text\s+and\s+(?:images?|visuals?)\s+generation",
+        ),
+    ),
+    Rule(
+        "v6.context.user_questions_and_replies",
+        "contextual_language_function",
+        "contextual_language_function",
+        bounded_alternatives(
+            r"(?:ask|pose)\s+(?:any|your|open[\s-]*ended|follow[\s-]*up|homework|interview)\s+questions?",
+            r"(?:get|receive|give[s]?|find|generat(?:e[sd]?|ing)|provid(?:e[sd]?|ing))\s+[^.!?。！？]{0,50}\b(?:answers?|responses?|replies)\s+(?:to|for)\s+[^.!?。！？]{0,42}\b(?:questions?|quer(?:y|ies))",
+            r"(?:responds?|repl(?:y|ies))\s+to\s+(?:your\s+|their\s+|user\s+)?(?:text\s+messages?|questions?|prompts?)",
+            r"(?:have|start|maintain|engage\s+in|supports?)\s+(?:a\s+|any\s+)?(?:free|free[\s-]*form|open[\s-]*ended|ongoing|unlimited|natural)(?:\s+(?:emotional|personalized))?\s+(?:discussions?|conversations?|dialogues?|chats?)",
+            r"(?:have|hold|maintain|carry\s+on)\s+(?:a\s+)?(?:conversations?|discussions?|dialogues?)\s+(?:about|on)\s+(?:any|almost\s+any)\s+topics?",
+            r"(?:answers?|solutions?)\s+to\s+(?:any|all|your|every)\s+(?:(?:property|homework|practice|faith|interview)\s+)?questions?",
+            r"(?:provide[sd]?|providing|receiv(?:e[sd]?|ing)|generat(?:e[sd]?|ing)|deliver(?:s|ing)?|whip\s+up)\s+"
+            + V6_TEXT_MODIFIERS + r"(?:answers?|replies|legal\s+opinions?)",
+            r"(?:provides?|gives?|delivers?)\s+(?:an?\s+)?(?:plain[\s-]*language|easy[\s-]*to[\s-]*understand|personalized)\s+explanations?\s+(?:of|for)\b",
+            r"(?:questions?|anything)\b[^.!?。！？]{0,55}\bask\s+(?:[A-Za-z][A-Za-z0-9-]*\s+){1,3}AI\b",
+            r"ask\s+(?:[A-Za-z][A-Za-z0-9-]*\s+){1,3}AI\b[^.!?。！？]{0,48}\b(?:questions?|anything)\b",
+            r"AI[\s-]+support\s+answers?\s+(?:questions?|in\s+seconds)",
+            r"(?:naturally\s+conversing\s+with|talk\s+to\s+an?\s+AI[\s-]+(?:sponsor|teacher|coach|therapist|lawyer))",
+        ),
+    ),
+    Rule(
+        "v6.context.summary_rewriting_or_translation",
+        "contextual_language_function",
+        "contextual_language_function",
+        bounded_alternatives(
+            r"(?:brief|concise|personalized|quick|automatic)\s+summar(?:y|ies)\s+of\s+(?:your\s+|long\s+|any\s+)?(?:emails?|letters?|documents?|articles?|reports?|transcripts?|conversations?)",
+            r"(?:highlights|key\s+(?:points|takeaways))\s+of\s+(?:any\s+|each\s+|the\s+)?(?:episodes?|podcasts?|meetings?|lectures?)",
+            r"(?:refin(?:e[sd]?|ing)|polish(?:es|ed|ing)?|rewrit(?:e[sn]?|ing)|rephras(?:e[sd]?|ing))\s+(?:your\s+|voice[\s-]+dictated\s+|the\s+)?(?:comments?|messages?|notes?|text|sentences?|paragraphs?)",
+            r"(?:explain(?:s|ing)?|correct(?:s|ing)?)\s+(?:your\s+|the\s+)?(?:grammar|spoken\s+sentences?|sentence\s+structure)",
+            r"(?:feedback|analysis)\s+(?:on|about|of)\s+(?:your\s+)?(?:answers?|responses?|sentences?|self[\s-]+introductions?|writing)",
+            r"turns?\s+[^.!?。！？]{1,60}\b(?:into\s+plain[\s-]*language|into\s+easy[\s-]*to[\s-]*understand\s+(?:text|language)|into\s+plain,\s+easy[\s-]*to[\s-]*understand\s+language)",
+            r"AI\s+(?:commentary|questions?\s+and\s+answers?|answers?\s+and\s+explanations?)\s+(?:function\s+)?(?:for|on|about)\b",
+            r"translat(?:e[sd]?|ing)\s+(?:your\s+|user[\s-]+provided\s+|any\s+|full\s+|entire\s+|whole\s+|selected\s+|free[\s-]*form\s+)?(?:texts?|sentences?|paragraphs?|documents?|transcripts?|conversations?)\s+[^.!?。！？]{0,26}\b(?:using|with|by)\s+(?:AI|artificial\s+intelligence)",
+            r"translat(?:e[sd]?|ing)\s+(?:any\s+|the\s+entire\s+|whole\s+|your\s+)?(?:documents?|messages?|full\s+sentences?|entire\s+paragraphs?|entire\s+conversations?|sentences?\s+you\s+(?:enter|provide|type))",
+        ),
+    ),
+    Rule(
+        "v6.context.localized_text_output_or_dialogue",
+        "contextual_language_function",
+        "contextual_language_function",
+        bounded_alternatives(
+            r"(?:realizand[oa]|hac(?:er|iendo)|formul(?:ar|ando))\s+preguntas?\s+y\s+recibi(?:r|endo)\s+respuestas?",
+            r"(?:responde[rn]?|respuest[ao]s?)\s+(?:a\s+)?(?:tus|sus|las|cualquier)\s+preguntas?",
+            r"(?:generar|redactar|escribir|resumir)\s+(?:(?:tus|sus|los|las|una?|nuev[oa]s?|creativ[oa]s?)\s+){0,3}(?:textos?|cartas?|mensajes?|histori[ae]s?|resúmenes?)",
+            r"(?:Texte|Antworten|Rezept\w*|Geschichten|Zusammenfassungen)\s+(?:mit\s+Bild\s+)?(?:schreiben|generieren|erstellen)",
+        ),
+    ),
+    Rule(
+        "v6.context.request_to_written_plan",
+        "contextual_language_function",
+        "contextual_language_function",
+        bounded_alternatives(
+            r"(?:type|enter|describe|input)\s+(?:in\s+)?(?:an?|your|the|what)\s+"
+            r"[^.!?。！？]{0,70}?\b(?:topics?|trips?|tasks?|jobs?|goals?|details?|needs?|destinations?)\b"
+            r"[^。！？]{0,125}\b(?:generat(?:e[sd]?|ing)|creat(?:e[sd]?|ing)|draft(?:s|ed|ing)?)\s+"
+            + V6_TEXT_MODIFIERS
+            + r"(?:itinerar(?:y|ies)|lists?\s+of\s+(?:options?|ideas?|actions?|steps?)|written\s+plans?|risk\s+assessments?|step[\s-]+by[\s-]+step\s+(?:plans?|instructions))",
+        ),
+    ),
+)
+
+# In a visual-generation clause, short terms such as "story creator" may
+# describe video rather than written output. Preserve explicitly textual
+# features of mixed apps, including lyrics, scripts, or actual written copy.
+V6_VISUAL_MEDIA_RE = bounded_alternatives(
+    r"(?:text|image|photo)[\s-]+to[\s-]+(?:video|image)",
+    r"(?:video|image|photo|anime|avatar|art|movie|film|poster|logo)\s+(?:generator|maker|creator|editor|creation|generation|animation)",
+    r"create\s+(?:animated\s+|engaging\s+|custom\s+)?videos?",
+    r"AI\s+(?:anime|art|avatar|video)|anime\s+(?:art|AI)|facial\s+animation|lip[\s-]+sync",
+    r"(?:text[\s-]+to[\s-]+speech|speech[\s-]+to[\s-]+text|voice\s+generators?)",
+)
+V6_EXPLICIT_WRITTEN_RE = bounded_alternatives(
+    r"(?<!speech to )(?<!speech-to-)(?:text|written)\s+(?:content|generation|output)|text\s+and\s+(?:images?|visuals?)\s+generation",
+    r"AI(?:[\s-]+(?:can|will|instantly|automatically))?\s+(?:writes?|drafts?|composes?|rewrites?|generates?)\s+"
+    + V6_TEXT_MODIFIERS + r"(?:stories|posts?|messages?|scripts?|articles?|texts?|lyrics)",
+    r"(?:lyrics|cover\s+letters?|flashcards?|quizzes?|marketing\s+copy)\s+(?:generat(?:ors?|ion)|writers?)",
+    r"(?:generat(?:e[sd]?|ing)|compose[sd]?)\s+" + V6_TEXT_MODIFIERS + r"(?:lyrics|cover\s+letters?|flashcards?|quizzes?|marketing\s+copy)",
+)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -738,8 +948,9 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-@lru_cache(maxsize=1)
-def ruleset_sha256() -> str:
+@lru_cache(maxsize=len(RULESET_VERSIONS))
+def ruleset_sha256(ruleset: str = DEFAULT_RULESET) -> str:
+    _, _, policy_version = RULESET_VERSIONS[ruleset]
     payload = [
         {
             "rule_id": rule.rule_id,
@@ -760,13 +971,45 @@ def ruleset_sha256() -> str:
             {"rule_id": "policy.rule_only_chat", "pattern": RULE_ONLY_CHAT_RE.pattern},
             {"rule_id": "policy.rule_only_negation", "pattern": RULE_ONLY_NEGATION_RE.pattern},
             {
-                "selection_policy_version": SELECTION_POLICY_VERSION,
+                "selection_policy_version": policy_version,
                 "context_window_chars": CONTEXT_WINDOW_CHARS,
                 "cross_field_evidence_enabled": True,
             },
         ]
     )
+    if ruleset == "v6":
+        payload.extend(
+            {
+                "rule_id": rule.rule_id,
+                "category": rule.category,
+                "tier": rule.tier,
+                "pattern": rule.pattern.pattern,
+                "flags": rule.pattern.flags,
+            }
+            for rule in (*V6_DIRECT_RULES, *V6_FEATURE_RULES)
+        )
+        payload.extend([
+            {"rule_id": "v6.context.ai_cue", "pattern": V6_AI_CUE_RE.pattern},
+            {"rule_id": "v6.context.scan_hint", "pattern": V6_SCAN_HINT_RE.pattern},
+            {"rule_id": "v6.policy.visual_media", "pattern": V6_VISUAL_MEDIA_RE.pattern},
+            {"rule_id": "v6.policy.explicit_written", "pattern": V6_EXPLICIT_WRITTEN_RE.pattern},
+            {
+                "v6_context_window_chars": V6_CONTEXT_WINDOW_CHARS,
+                "v6_media_context_padding": V6_MEDIA_CONTEXT_PADDING,
+            },
+        ])
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+@lru_cache(maxsize=len(RULESET_VERSIONS))
+def ruleset_metadata(ruleset: str) -> dict[str, str]:
+    script_version, ruleset_version, policy_version = RULESET_VERSIONS[ruleset]
+    return {
+        "script_version": script_version,
+        "ruleset_version": ruleset_version,
+        "ruleset_sha256": ruleset_sha256(ruleset),
+        "selection_policy_version": policy_version,
+    }
 
 
 def evidence_snippet(text: str, start: int, end: int, radius: int = 90) -> str:
@@ -811,6 +1054,8 @@ def closest_cooccurrence(
     text: str,
     left_pattern: re.Pattern[str],
     right_pattern: re.Pattern[str],
+    *,
+    max_gap: int = CONTEXT_WINDOW_CHARS,
 ) -> tuple[int, int] | None:
     left_matches = list(left_pattern.finditer(text))
     right_matches = list(right_pattern.finditer(text))
@@ -821,7 +1066,7 @@ def closest_cooccurrence(
     while left_index < len(left_matches) and right_index < len(right_matches):
         left, right = left_matches[left_index], right_matches[right_index]
         gap = span_gap(left, right)
-        if gap <= CONTEXT_WINDOW_CHARS:
+        if gap <= max_gap:
             candidate = (gap, min(left.start(), right.start()), max(left.end(), right.end()))
             if best is None or candidate < best:
                 best = candidate
@@ -928,12 +1173,63 @@ PRIMARY_TIER_BY_CATEGORY = {
 }
 
 
-def classify_record(record: dict[str, Any]) -> dict[str, Any]:
+def v6_matches(
+    fields: Iterable[tuple[str, str]], *, has_media_evidence: bool = False
+) -> list[dict[str, Any]]:
+    matches = []
+    for source_field, text in fields:
+        if not V6_SCAN_HINT_RE.search(text):
+            continue
+        scan = URL_OR_EMAIL_RE.sub(lambda match: " " * len(match.group(0)), text)
+        spans: list[tuple[Rule, tuple[int, int]]] = []
+        for rule in V6_DIRECT_RULES:
+            match = rule.pattern.search(scan)
+            if match:
+                spans.append((rule, match.span()))
+        if V6_AI_CUE_RE.search(scan):
+            for rule in V6_FEATURE_RULES:
+                span = closest_cooccurrence(
+                    scan, V6_AI_CUE_RE, rule.pattern, max_gap=V6_CONTEXT_WINDOW_CHARS
+                )
+                if span is None:
+                    continue
+                spans.append((rule, span))
+        for rule, (start, end) in spans:
+            local_context = scan[
+                max(0, start - V6_MEDIA_CONTEXT_PADDING):end + V6_MEDIA_CONTEXT_PADDING
+            ]
+            if (
+                rule.rule_id in {
+                    "v6.context.specific_text_output",
+                    "v6.named.adopted_model_or_service_variant",
+                }
+                and (has_media_evidence or V6_VISUAL_MEDIA_RE.search(local_context))
+                and not V6_EXPLICIT_WRITTEN_RE.search(local_context)
+            ):
+                continue
+            matches.append({
+                "rule_id": rule.rule_id,
+                "category": rule.category,
+                "tier": rule.tier,
+                "source_field": source_field,
+                "match": text[start:end],
+                "snippet": evidence_snippet(text, start, end),
+            })
+    return matches
+
+
+def classify_record(record: dict[str, Any], *, ruleset: str = DEFAULT_RULESET) -> dict[str, Any]:
+    metadata = ruleset_metadata(ruleset)
     description = normalize_text(record.get("description"))
     recent_changes = normalize_text(record.get("recentChanges"))
     fields = (("description", description), ("recentChanges", recent_changes))
     matches = direct_matches(fields)
     matches.extend(contextual_matches(fields))
+    if ruleset == "v6":
+        has_media_evidence = any(
+            hit["category"] == "nonlanguage_genai" for hit in matches
+        )
+        matches.extend(v6_matches(fields, has_media_evidence=has_media_evidence))
 
     by_category: dict[str, list[dict[str, Any]]] = {}
     for match in matches:
@@ -964,7 +1260,7 @@ def classify_record(record: dict[str, Any]) -> dict[str, Any]:
     )
     has_strong_language_generation = bool(
         matched_rule_ids
-        & {"function.ai_writing_text_code", "function.chat_over_content"}
+        & {"function.ai_writing_text_code", "function.chat_over_content", "v6.context.specific_text_output"}
     )
     has_rule_only_chat = any(
         not RULE_ONLY_NEGATION_RE.search(text[max(0, match.start() - 40):match.start()])
@@ -994,10 +1290,7 @@ def classify_record(record: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "schema_version": ANALYSIS_SCHEMA_VERSION,
-        "script_version": SCRIPT_VERSION,
-        "ruleset_version": RULESET_VERSION,
-        "ruleset_sha256": ruleset_sha256(),
-        "selection_policy_version": SELECTION_POLICY_VERSION,
+        **metadata,
         "is_llm_candidate": is_llm_candidate,
         "candidate_tier": candidate_tier,
         "excluded_reason": excluded_reason,
@@ -1076,21 +1369,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Translated/cleaned JSONL with docid, description, and recentChanges",
     )
     parser.add_argument(
+        "--ruleset",
+        choices=tuple(RULESET_VERSIONS),
+        default=DEFAULT_RULESET,
+        help="Keyword rules version (default: v6; v5 reproduces the original channel B)",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
-        default=data_dir / "google_play_apps_llm_keyword_candidates.jsonl",
-        help="Primary LLM-oriented candidate JSONL",
+        help="Primary LLM-oriented candidate JSONL (default: versioned name for v6)",
     )
     parser.add_argument(
         "--genai-control-output",
         type=Path,
-        default=data_dir / "google_play_apps_nonlanguage_genai_controls.jsonl",
         help="Pure image/video/audio GenAI control-pool JSONL",
     )
     parser.add_argument(
         "--summary-output",
         type=Path,
-        default=data_dir / "google_play_apps_llm_keyword_summary.json",
         help="Run manifest and rule-level counts",
     )
     parser.add_argument(
@@ -1110,11 +1406,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Atomically replace outputs if they already exist",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    suffix = "" if args.ruleset == "v5" else f"_{args.ruleset}"
+    args.output = args.output or data_dir / f"google_play_apps_llm_keyword_candidates{suffix}.jsonl"
+    args.genai_control_output = args.genai_control_output or (
+        data_dir / f"google_play_apps_nonlanguage_genai_controls{suffix}.jsonl"
+    )
+    args.summary_output = args.summary_output or data_dir / f"google_play_apps_llm_keyword_summary{suffix}.json"
+    return args
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     validate_paths(args)
+    metadata = ruleset_metadata(args.ruleset)
     started_at = utc_now()
     input_digest = hashlib.sha256()
     output_digest = hashlib.sha256()
@@ -1163,7 +1467,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             record["docid"] = docid
             counts["valid_unique_records"] += 1
 
-            analysis = classify_record(record)
+            analysis = classify_record(record, ruleset=args.ruleset)
             present_categories = set(analysis["matched_categories"])
             present_categories.update(
                 match["category"] for match in analysis["nonlanguage_genai_matches"]
@@ -1221,16 +1525,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     summary = {
         "schema_version": SUMMARY_SCHEMA_VERSION,
-        "script_version": SCRIPT_VERSION,
-        "ruleset_version": RULESET_VERSION,
-        "ruleset_sha256": ruleset_sha256(),
+        **metadata,
         "started_at_utc": started_at,
         "finished_at_utc": utc_now(),
         "complete_input_scan": reached_eof,
         "limit": args.limit,
         "context_window_chars": CONTEXT_WINDOW_CHARS,
-        "selection_policy_version": SELECTION_POLICY_VERSION,
         "cross_field_evidence_enabled": True,
+        **({"v6_context_window_chars": V6_CONTEXT_WINDOW_CHARS} if args.ruleset == "v6" else {}),
         "method_note": (
             "Keyword retrieval is an LLM-oriented candidate stage, not an LLM label. "
             "Traditional ML/DL, OCR, speech, translation and pure non-language AI "

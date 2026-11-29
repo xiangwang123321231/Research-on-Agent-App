@@ -32,7 +32,7 @@ API_BASE_URL = ""
 API_MODEL = ""
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
-LOCAL_MODEL = "qwen3:14b"
+LOCAL_MODEL = "qwen3.8:27b"
 
 SCRIPT_VERSION = "llm-semantic-screen-strict-v1"
 PROMPT_VERSION = "llm-screening-prompt-strict-v1-explicit-evidence"
@@ -846,7 +846,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model",
         default=None,
         help=(
-            "Model override. Defaults to LOCAL_LLM_MODEL/qwen3:14b for the "
+            f"Model override. Defaults to LOCAL_LLM_MODEL or {LOCAL_MODEL} for the "
             "local backend or LLM_API_MODEL for the API backend"
         ),
     )
