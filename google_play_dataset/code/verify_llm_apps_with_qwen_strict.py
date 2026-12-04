@@ -32,7 +32,7 @@ API_BASE_URL = ""
 API_MODEL = ""
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
-LOCAL_MODEL = "qwen3.8:27b"
+LOCAL_MODEL = "qwen3:14b"
 
 SCRIPT_VERSION = "llm-semantic-screen-strict-v1"
 PROMPT_VERSION = "llm-screening-prompt-strict-v1-explicit-evidence"
@@ -420,10 +420,13 @@ def validate_decision(
     }
 
 
-def create_client(base_url: str, api_key: str, timeout: float):
+def create_client(
+    base_url: str, api_key: str, timeout: float, *, backend: str = "local"
+):
     try:
         import httpx
-        from openai import OpenAI
+        if backend != "ollama":
+            from openai import OpenAI
     except ImportError as exc:
         raise RuntimeError(
             "The 'openai' and 'httpx' packages are required. "
@@ -432,6 +435,14 @@ def create_client(base_url: str, api_key: str, timeout: float):
 
     http_client = None
     try:
+        if backend == "ollama":
+            return httpx.Client(
+                base_url=base_url,
+                timeout=timeout,
+                follow_redirects=True,
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
+            )
+
         # Older OpenAI 1.x wrappers pass the removed httpx 'proxies' argument.
         # Inject a plain client so both old/new SDKs bypass that wrapper.
         http_client = httpx.Client(timeout=timeout, follow_redirects=True)
@@ -505,6 +516,7 @@ def request_decision(
     reasoning_effort: str,
     max_output_tokens: int,
     max_retries: int,
+    backend: str = "local",
 ) -> dict[str, Any]:
     user_prompt = build_user_prompt(description, recent_changes)
     last_error: Exception | None = None
@@ -516,22 +528,42 @@ def request_decision(
     for attempt in range(1, max_retries + 1):
         failure_kind = "model_call"
         try:
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                    *repair_messages,
-                ],
-                response_format={"type": "json_object"},
-                temperature=temperature,
-                seed=seed,
-                # Old SDK signatures lack reasoning_effort; extra_body sends
-                # the same wire parameter without requiring a SDK upgrade.
-                extra_body={"reasoning_effort": reasoning_effort},
-                max_tokens=max_output_tokens,
-            )
-            raw = response.choices[0].message.content
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+                *repair_messages,
+            ]
+            if backend == "ollama":
+                response = client.post(
+                    "api/chat",
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "stream": False,
+                        "think": reasoning_effort == "on",
+                        "format": "json",
+                        "options": {
+                            "temperature": temperature,
+                            "seed": seed,
+                            "num_predict": max_output_tokens,
+                        },
+                    },
+                )
+                if not response.is_success:
+                    raise RuntimeError(f"Ollama HTTP {response.status_code}: {response.text}")
+                raw = response.json()["message"]["content"]
+            else:
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    temperature=temperature,
+                    seed=seed,
+                    # Old SDK signatures lack reasoning_effort.
+                    extra_body={"reasoning_effort": reasoning_effort},
+                    max_tokens=max_output_tokens,
+                )
+                raw = response.choices[0].message.content
             last_response = raw if isinstance(raw, str) else None
             failure_kind = "output_validation"
             try:
@@ -838,9 +870,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--backend",
-        choices=("local", "api"),
+        choices=("local", "ollama", "api"),
         default="local",
-        help="Inference backend; defaults to local Ollama",
+        help="Local OpenAI-compatible, native Ollama, or remote OpenAI-compatible inference",
     )
     parser.add_argument(
         "--model",
@@ -859,9 +891,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--base-url",
         default=None,
         help=(
-            "OpenAI-compatible base URL override. Otherwise use "
-            "LLM_API_BASE_URL for remote API inference or "
-            "LOCAL_LLM_BASE_URL/http://localhost:11434/v1 locally"
+            "Inference server base URL override. Use the server root for native Ollama. "
+            "Defaults to LLM_API_BASE_URL for remote API inference or "
+            "LOCAL_LLM_BASE_URL/http://localhost:11434 locally"
         ),
     )
     parser.add_argument(
@@ -881,13 +913,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--reasoning-effort",
-        choices=("none", "low", "medium", "high"),
+        choices=("none", "on", "low", "medium", "high", "xhigh"),
         default="none",
-        help="Qwen3/Ollama reasoning level; 'none' disables extended thinking",
+        help="Use 'on' or 'none' with native Ollama (default: %(default)s)",
     )
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--max-retries", type=int, default=5)
-    parser.add_argument("--max-output-tokens", type=int, default=500)
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=8192,
+        help="Generated token limit per attempt, including reasoning (default: %(default)s)",
+    )
     parser.add_argument(
         "--max-description-chars",
         type=int,
@@ -918,7 +955,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_model_backend(args: argparse.Namespace) -> str:
-    """Resolve an explicitly selected local Ollama or remote API backend."""
+    """Resolve the selected inference server, model, and credentials."""
     if args.backend == "api":
         api_key = os.getenv(args.api_key_env, "").strip() or API_KEY.strip()
         if not api_key:
@@ -951,7 +988,13 @@ def resolve_model_backend(args: argparse.Namespace) -> str:
         "LOCAL_LLM_BASE_URL", ""
     ).strip() or LOCAL_BASE_URL
     args.model = args.model or os.getenv("LOCAL_LLM_MODEL", "").strip() or LOCAL_MODEL
-    return os.getenv("LOCAL_API_KEY", "").strip() or "ollama"
+    api_key = os.getenv("LOCAL_API_KEY", "").strip()
+    if args.backend == "ollama":
+        args.base_url = args.base_url.rstrip("/")
+        if args.base_url.endswith("/v1"):
+            args.base_url = args.base_url[:-3]
+        return api_key
+    return api_key or "ollama"
 
 
 def validate_args(args: argparse.Namespace) -> None:
@@ -961,6 +1004,10 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--temperature must be between 0 and 2")
     if args.timeout <= 0:
         raise ValueError("--timeout must be positive")
+    if args.backend == "ollama" and args.reasoning_effort not in ("on", "none"):
+        raise ValueError("--backend ollama accepts --reasoning-effort on or none")
+    if args.backend != "ollama" and args.reasoning_effort == "on":
+        raise ValueError("--reasoning-effort on requires --backend ollama")
     if args.max_retries <= 0:
         raise ValueError("--max-retries must be positive")
     if args.max_output_tokens <= 0:
@@ -1015,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        client = create_client(args.base_url, api_key, args.timeout)
+        client = create_client(args.base_url, api_key, args.timeout, backend=args.backend)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -1092,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                         reasoning_effort=args.reasoning_effort,
                         max_output_tokens=args.max_output_tokens,
                         max_retries=args.max_retries,
+                        backend=args.backend,
                     )
                 except RuntimeError as exc:
                     failure_record = {
